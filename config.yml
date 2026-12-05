@@ -115,10 +115,8 @@ bedsInterval: 10000     # ms between checks
 
 # Replies to players in chat
 chatRespond: true             # Reply to greetings
-chatGreetings:                # Words that trigger a reply
-  - hello
-  - hi
-chatReply: "Hello, {player}!" # Reply text, {player} is the sender's name
+chatGreetings: []             # Words that trigger a reply
+chatReply: "" # Reply text, {player} is the sender's name
 
 # Discord webhook alerts
 discordEnabled: false
