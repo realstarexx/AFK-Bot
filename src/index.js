@@ -146,7 +146,8 @@ const watch = utils['server-watch'];
 const maxChecks = watch['max-tries'] ?? 30;
 const checkInterval = watch.interval ?? 300000;
 const offlinePattern = new RegExp(watch['offline-pattern'], 'i');
-const greeting = new RegExp(`\\b(${chat.greetings.join('|')})\\b`, 'i');
+const greetingWords = ((chat && chat.greetings) || []).filter(Boolean);
+const greeting = greetingWords.length ? new RegExp(`\\b(${greetingWords.join('|')})\\b`, 'i') : null;
 const account = config.accounts && config.accounts[0];
 
 if (!account || !account.username) {
@@ -453,6 +454,40 @@ const actions = {
   reconnect: () => reconnectServer()
 };
 
+function runCommand(raw) {
+  const input = String(raw || '').replace(/[\r\n]+/g, ' ').trim();
+  const reply = (ok, result, toChat = false) => {
+    if (toChat && bot && state.connected) bot.chat(result.slice(0, 250));
+    return { ok, result };
+  };
+  if (input === 'status') return reply(true, `${currentStatus()} uptime=${uptime()}s`, true);
+  if (input === 'join') return reply(true, joinServer());
+  if (input === 'disconnect') return reply(true, leaveServer());
+  if (input === 'reconnect') return reply(true, reconnectServer());
+  if (!bot || !state.connected) return reply(false, 'Bot not connected');
+  if (input.startsWith('say ') && input.length > 4) {
+    bot.chat(input.slice(4));
+    return reply(true, 'sent');
+  }
+  if (input.startsWith('cmd ') && input.length > 4) {
+    bot.chat(`/${input.slice(4)}`);
+    return reply(true, 'sent');
+  }
+  return reply(false, 'Unknown command. Use status, join, disconnect, reconnect, say <text> or cmd <command>');
+}
+
+function handleCmd(req, res, url) {
+  if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, { Allow: 'GET' });
+  if (req.headers['sec-fetch-site'] === 'cross-site') return sendJson(res, 403, { ok: false, error: 'cross-site requests are not allowed' });
+  const input = url.searchParams.get('input');
+  if (!input || !input.trim() || input.length > 256) {
+    return sendJson(res, 400, { ok: false, error: 'input is required (max 256 characters), for example ?input=status, ?input=say Hello or ?input=cmd time set day' });
+  }
+  const outcome = runCommand(input);
+  log('Api', `Command: ${input.replace(/[\r\n]+/g, ' ').slice(0, 100)}`);
+  sendJson(res, outcome.ok ? 200 : 409, { ok: outcome.ok, input, result: outcome.result });
+}
+
 async function handleApi(req, res) {
   if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, { Allow: 'POST' });
   try {
@@ -469,13 +504,15 @@ async function handleApi(req, res) {
 }
 
 const web = http.createServer((req, res) => {
-  let pathname;
+  let url;
   try {
-    pathname = new URL(req.url, 'http://localhost').pathname;
+    url = new URL(req.url, 'http://localhost');
   } catch {
     return sendJson(res, 400, { ok: false, error: 'bad request' });
   }
+  const pathname = url.pathname;
 
+  if (pathname === '/api/cmd') return handleCmd(req, res, url);
   if (pathname === '/api') return handleApi(req, res);
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendJson(res, 405, { ok: false, error: 'method not allowed' }, { Allow: 'GET, HEAD' });
@@ -753,7 +790,7 @@ function startModules(target) {
     }, beds.interval);
   }
 
-  if (modules.chat && chat.respond) {
+  if (modules.chat && chat && chat.respond && greeting && chat.reply) {
     target.on('chat', (username, message) => {
       if (username !== target.username && greeting.test(message)) {
         target.chat(chat.reply.replaceAll('{player}', username));
@@ -845,22 +882,7 @@ function createBot() {
 }
 
 readline.createInterface({ input: process.stdin, terminal: false }).on('line', (line) => {
-  const input = line.trim();
-  if (input === 'status') {
-    log('Console', `${currentStatus()} uptime=${uptime()}s`);
-  } else if (input === 'join') {
-    log('Console', joinServer());
-  } else if (input === 'disconnect') {
-    log('Console', leaveServer());
-  } else if (input === 'reconnect') {
-    log('Console', reconnectServer());
-  } else if (!bot || !state.connected) {
-    log('Console', 'Bot not connected');
-  } else if (input.startsWith('say ')) {
-    bot.chat(input.slice(4));
-  } else if (input.startsWith('cmd ')) {
-    bot.chat(`/${input.slice(4)}`);
-  }
+  if (line.trim()) log('Console', runCommand(line).result);
 });
 
 process.on('uncaughtException', (err) => {
