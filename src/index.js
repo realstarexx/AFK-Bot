@@ -466,41 +466,23 @@ function parseBool(value) {
   return null;
 }
 
-const TELLRAW_PREFIX = '/tellraw @a ';
 let outboxAt = 0;
 
-function tellraw(items) {
-  const commands = [];
-  let current = [];
-  const flush = () => {
-    if (!current.length) return;
-    commands.push(`${TELLRAW_PREFIX}${JSON.stringify(current)}`);
-    current = [];
-  };
-  for (const [label, value, color] of items) {
-    const pieces = [];
-    if (label) pieces.push({ text: `${clean(label).slice(0, 60)} `, color: 'gray' });
-    pieces.push({ text: clean(value).slice(0, 140), color });
-    const next = current.length ? [...current, { text: ' | ', color: 'dark_gray' }, ...pieces] : pieces;
-    if (current.length && TELLRAW_PREFIX.length + JSON.stringify(next).length > 250) {
-      flush();
-      current = [...pieces];
-    } else {
-      current = next;
-    }
-  }
-  flush();
-  return commands;
+function plainMessage(items) {
+  return items.map(([label, value]) => {
+    const text = clean(value).slice(0, 140);
+    return label ? `${clean(label).slice(0, 60)} ${text}` : text;
+  }).filter(Boolean).join(' | ');
 }
 
 function announce(groups) {
   if (!bot || !state.connected) return;
   const target = bot;
-  groups.flatMap((items) => tellraw(items)).forEach((command) => {
+  groups.map((items) => plainMessage(items)).filter(Boolean).forEach((message) => {
     const at = Math.max(Date.now(), outboxAt);
     outboxAt = at + 300;
     setTimeout(() => {
-      if (bot === target && state.connected) target.chat(command);
+      if (bot === target && state.connected) target.chat(message);
     }, at - Date.now());
   });
 }
