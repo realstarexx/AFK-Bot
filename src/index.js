@@ -99,6 +99,7 @@ const KEYS = {
   combatAttackInterval: 'combat.attack-interval',
   combatAutoEat: 'combat.auto-eat',
   combatEatBelow: 'combat.eat-below',
+  combatFightBack: 'combat.fight-back',
   bedsNightStart: 'beds.night-start',
   bedsNightEnd: 'beds.night-end',
   bedsSearchDistance: 'beds.search-distance',
@@ -458,6 +459,11 @@ const actions = {
 };
 
 const clean = (text) => String(text == null ? '' : text).replace(/[\u0000-\u001f\u007f\u00a7]+/g, ' ').trim();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const HELP = 'Commands: !status, !go <x y z> [punch|mine], !stop, !eat, !fight <player>, !switch <name> <true|false>';
+const BAD_FOOD = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'chorus_fruit', 'suspicious_stew', 'chicken']);
+let outboxAt = 0;
+let fight = null;
 
 function parseBool(value) {
   const text = String(value || '').toLowerCase();
@@ -466,50 +472,84 @@ function parseBool(value) {
   return null;
 }
 
-let outboxAt = 0;
-
-function plainMessage(items) {
-  return items.map(([label, value]) => {
-    const text = clean(value).slice(0, 140);
-    return label ? `${clean(label).slice(0, 60)} ${text}` : text;
-  }).filter(Boolean).join(' | ');
-}
-
-function announce(groups) {
+function say(text) {
   if (!bot || !state.connected) return;
   const target = bot;
-  groups.map((items) => plainMessage(items)).filter(Boolean).forEach((message) => {
+  let rest = clean(text).replace(/^[/!]+/, '');
+  while (rest) {
+    let cut = rest.length;
+    if (cut > 240) {
+      cut = rest.lastIndexOf(' ', 240);
+      if (cut < 1) cut = 240;
+    }
+    const line = rest.slice(0, cut).trim();
+    rest = rest.slice(cut).trim();
+    if (!line) continue;
     const at = Math.max(Date.now(), outboxAt);
-    outboxAt = at + 300;
+    outboxAt = at + 400;
     setTimeout(() => {
-      if (bot === target && state.connected) target.chat(message);
+      if (bot === target && state.connected) target.chat(line);
     }, at - Date.now());
-  });
+  }
 }
 
 function statusItems() {
   const live = liveState();
   const p = live.player;
-  const items = [['Uptime', span(Date.now() - state.startedAt), 'aqua']];
-  if (state.connectedAt) items.push(['Connected', span(Date.now() - state.connectedAt), 'green']);
-  else items.push(['Attempt', String(state.attempts), 'gold']);
+  const items = [['Uptime', span(Date.now() - state.startedAt)]];
+  if (state.connectedAt) items.push(['Connected', span(Date.now() - state.connectedAt)]);
+  else items.push(['Attempt', String(state.attempts)]);
   if (p) {
-    if (p.health != null) items.push(['Health', `${p.health}/20`, 'red']);
-    if (p.food != null) items.push(['Food', `${p.food}/20`, 'gold']);
-    if (p.latency != null) items.push(['Ping', `${p.latency}ms`, 'light_purple']);
-    items.push(['Players', String(p.playersOnline), 'yellow']);
-    if (p.position) items.push(['Pos', p.position.map(Math.floor).join(', '), '#FF69B4']);
-    if (p.dimension) items.push(['Dim', String(p.dimension).replace('minecraft:', ''), '#87CEEB']);
+    if (p.health != null) items.push(['Health', `${p.health}/20`]);
+    if (p.food != null) items.push(['Food', `${p.food}/20`]);
+    if (p.latency != null) items.push(['Ping', `${p.latency}ms`]);
+    items.push(['Players', String(p.playersOnline)]);
+    if (p.position) items.push(['Pos', p.position.map(Math.floor).join(', ')]);
+    if (p.dimension) items.push(['Dim', String(p.dimension).replace('minecraft:', '')]);
   }
-  items.push(['Version', String(server.version), '#FFA500']);
+  items.push(['Version', String(server.version)]);
   return items;
 }
 
 function runStatus() {
-  const items = statusItems();
-  const plain = items.map(([label, value]) => `${label} ${value}`).join(' | ');
-  announce([items]);
-  return { ok: true, result: state.connected ? plain : `${currentStatus()} | ${plain}` };
+  const plain = statusItems().map(([label, value]) => `${label} ${value}`).join(' | ');
+  return { ok: true, result: state.connected ? plain : `${currentStatus()} | ${plain}`, say: plain };
+}
+
+function begin(target) {
+  cancelManual(target);
+  busy = true;
+  return manualToken;
+}
+
+function finish(target, token) {
+  if (token !== manualToken) return;
+  busy = false;
+  if (bot === target && state.connected) applySneak(target);
+}
+
+function cancelManual(target) {
+  manualToken++;
+  busy = false;
+  fight = null;
+  if (!target) return;
+  try { target.pathfinder.setGoal(null); } catch {}
+  try { target.stopDigging(); } catch {}
+  try { target.deactivateItem(); } catch {}
+  try { target.clearControlStates(); } catch {}
+}
+
+function withTimeout(promise, ms, onTimeout, message = 'Timed out') {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        try { onTimeout(); } catch {}
+        reject(new Error(message));
+      }, ms);
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 function parseGo(text) {
@@ -529,52 +569,37 @@ function parseGo(text) {
   return { x: coords[0], y: coords[1], z: coords[2], action };
 }
 
-function withTimeout(promise, ms, onTimeout) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((resolve, reject) => {
-      timer = setTimeout(() => {
-        onTimeout();
-        reject(new Error('Timed out'));
-      }, ms);
-    })
-  ]).finally(() => clearTimeout(timer));
-}
-
 async function performGo(target, spec, token) {
   const { x, y, z, action } = spec;
   target.pathfinder.setMovements(new Movements(target, minecraftData(server.version)));
   target.setControlState('sneak', false);
-  try {
-    const goal = action ? new goals.GoalNear(x, y, z, 3) : new goals.GoalBlock(x, y, z);
-    await withTimeout(target.pathfinder.goto(goal), 120000, () => target.pathfinder.setGoal(null));
-    if (token !== manualToken) return null;
-    const here = target.entity.position;
-    const point = here.offset(x - here.x, y - here.y, z - here.z);
-    const where = `${x} ${y} ${z}`;
-    if (!action) return [['Arrived at', where, 'green']];
-    if (action === 'mine') {
-      const block = target.blockAt(point);
-      if (!block || block.name === 'air' || block.name.endsWith('_air')) return [['Nothing to mine at', where, 'red']];
-      if (!block.diggable) return [[`Cannot mine ${block.name} at`, where, 'red']];
-      await withTimeout(target.dig(block), 120000, () => target.stopDigging());
-      return token === manualToken ? [[`Mined ${block.name} at`, where, 'green']] : null;
-    }
-    const center = point.offset(0.5, 0.5, 0.5);
-    const victim = Object.values(target.entities).find((e) =>
-      e !== target.entity && e.position && !['object', 'orb', 'global', 'other'].includes(e.type) && e.position.distanceTo(center) < 1.5
-    );
-    if (victim) {
-      target.attack(victim);
-      return [[`Punched ${victim.username || victim.name || 'entity'} at`, where, 'green']];
-    }
-    await target.lookAt(center, true);
-    target.swingArm();
-    return [['Punched the block at', where, 'green']];
-  } finally {
-    if (bot === target && state.connected && token === manualToken) applySneak(target);
+  const goal = action ? new goals.GoalNear(x, y, z, 3) : new goals.GoalBlock(x, y, z);
+  await withTimeout(target.pathfinder.goto(goal), 120000, () => target.pathfinder.setGoal(null), 'Walking timed out after 2 minutes');
+  if (token !== manualToken) return null;
+  const here = target.entity.position;
+  const point = here.offset(x - here.x, y - here.y, z - here.z);
+  const where = `${x} ${y} ${z}`;
+  if (!action) return `Arrived at ${where}`;
+  if (action === 'mine') {
+    const block = target.blockAt(point);
+    if (!block || block.name === 'air' || block.name.endsWith('_air')) return `Nothing to mine at ${where}`;
+    if (!block.diggable) return `Cannot mine ${block.name} at ${where}`;
+    const tool = target.pathfinder.bestHarvestTool ? target.pathfinder.bestHarvestTool(block) : null;
+    if (tool) await target.equip(tool, 'hand').catch(() => {});
+    await withTimeout(target.dig(block), 120000, () => target.stopDigging(), `Mining ${block.name} timed out after 2 minutes, stopped`);
+    return token === manualToken ? `Mined ${block.name} at ${where}` : null;
   }
+  const center = point.offset(0.5, 0.5, 0.5);
+  const victim = Object.values(target.entities).find((e) =>
+    e !== target.entity && e.position && !['object', 'orb', 'global', 'other'].includes(e.type) && e.position.distanceTo(center) < 1.5
+  );
+  if (victim) {
+    target.attack(victim);
+    return `Punched ${victim.username || victim.name || 'entity'} at ${where}`;
+  }
+  await target.lookAt(center, true);
+  target.swingArm();
+  return `Punched the block at ${where}`;
 }
 
 function startGo(text) {
@@ -582,22 +607,128 @@ function startGo(text) {
   const spec = parseGo(text);
   if (!spec) return { ok: false, result: 'Usage: go <x y z> [punch|mine], use ~ for relative coordinates' };
   const target = bot;
-  const token = ++manualToken;
-  busy = true;
-  const where = `${spec.x} ${spec.y} ${spec.z}`;
-  const plan = spec.action ? `${where} then ${spec.action}` : where;
-  announce([[['Going to', plan, 'aqua']]]);
+  const token = begin(target);
+  const plan = `${spec.x} ${spec.y} ${spec.z}${spec.action ? ` then ${spec.action}` : ''}`;
   performGo(target, spec, token)
-    .then((items) => {
-      if (items && token === manualToken) announce([items]);
+    .then((message) => {
+      if (message && token === manualToken) {
+        log('Go', message);
+        say(message);
+      }
     })
     .catch((err) => {
-      if (token === manualToken) announce([[['', `Failed: ${err.message}`, 'red']]]);
+      if (token !== manualToken) return;
+      log('Go', `Failed: ${err.message}`);
+      say(`Failed: ${err.message}`);
     })
-    .finally(() => {
-      if (token === manualToken) busy = false;
-    });
+    .finally(() => finish(target, token));
   return { ok: true, result: `going to ${plan}` };
+}
+
+function pickFood(target) {
+  const registry = minecraftData(server.version);
+  let best = null;
+  let bestScore = -Infinity;
+  for (const item of target.inventory.items()) {
+    const food = registry.foodsByName[item.name];
+    if (!food || BAD_FOOD.has(item.name)) continue;
+    const score = food.foodPoints + food.saturation - (item.name.includes('golden_apple') ? 100 : 0);
+    if (score > bestScore) {
+      best = item;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+async function eatNow(target) {
+  const food = pickFood(target);
+  if (!food) return null;
+  await target.equip(food, 'hand');
+  await withTimeout(target.consume(), 6000, () => target.deactivateItem(), 'Eating timed out');
+  return `Ate ${food.name}`;
+}
+
+function startEat() {
+  if (!bot || !state.connected) return { ok: false, result: 'Bot not connected' };
+  if (bot.food >= 20) return { ok: true, result: 'not hungry', say: 'Not hungry' };
+  if (!pickFood(bot)) return { ok: false, result: 'No food in inventory' };
+  const target = bot;
+  const token = begin(target);
+  eatNow(target)
+    .then((message) => {
+      if (token !== manualToken) return;
+      log('Eat', message || 'No food in inventory');
+      say(message || 'No food in inventory');
+    })
+    .catch((err) => {
+      if (token !== manualToken) return;
+      log('Eat', `Failed: ${err.message}`);
+      say(`Could not eat: ${err.message}`);
+    })
+    .finally(() => finish(target, token));
+  return { ok: true, result: 'eating' };
+}
+
+async function fightLoop(target, victim, token) {
+  target.pathfinder.setMovements(new Movements(target, minecraftData(server.version)));
+  const items = target.inventory.items();
+  const weapon = items.find((item) => item.name.endsWith('_sword')) || items.find((item) => item.name.endsWith('_axe'));
+  if (weapon) await target.equip(weapon, 'hand').catch(() => {});
+  const started = Date.now();
+  while (token === manualToken && bot === target && state.connected) {
+    const live = target.entities[victim.id];
+    if (!live || !live.position) return 'target gone';
+    if (!fight || Date.now() - fight.lastHit > 15000) return 'calmed down';
+    if (Date.now() - started > 60000) return 'time limit';
+    if (target.entity.position.distanceTo(live.position) > 3) {
+      target.pathfinder.setGoal(new goals.GoalFollow(live, 2), true);
+      await sleep(250);
+    } else {
+      target.pathfinder.setGoal(null);
+      await target.lookAt(live.position.offset(0, 1.2, 0)).catch(() => {});
+      target.attack(live);
+      await sleep(550);
+    }
+  }
+  return 'stopped';
+}
+
+function startFight(target, victim, why) {
+  if (fight && fight.id === victim.id) {
+    fight.lastHit = Date.now();
+    return;
+  }
+  const token = begin(target);
+  fight = { id: victim.id, lastHit: Date.now() };
+  const name = victim.username || victim.displayName || victim.name || 'entity';
+  log('Combat', `Fighting ${name} (${why})`);
+  fightLoop(target, victim, token)
+    .then((outcome) => log('Combat', `Fight with ${name} ended: ${outcome}`))
+    .catch((err) => log('Combat', `Fight with ${name} failed: ${err.message}`))
+    .finally(() => {
+      if (token === manualToken) {
+        fight = null;
+        try { target.pathfinder.setGoal(null); } catch {}
+      }
+      finish(target, token);
+    });
+}
+
+function runFight(name) {
+  if (!bot || !state.connected) return { ok: false, result: 'Bot not connected' };
+  if (!name) return { ok: false, result: 'Usage: fight <player>' };
+  const found = Object.values(bot.players).find((player) => player.username.toLowerCase() === name.toLowerCase());
+  if (!found || !found.entity || found.entity === bot.entity) return { ok: false, result: `Player ${clean(name).slice(0, 20)} not found nearby` };
+  startFight(bot, found.entity, 'command');
+  return { ok: true, result: `fighting ${found.username}` };
+}
+
+function runStop() {
+  if (!bot || !state.connected) return { ok: false, result: 'Bot not connected' };
+  cancelManual(bot);
+  applySneak(bot);
+  return { ok: true, result: 'stopped', say: 'Stopped' };
 }
 
 function toggleNames() {
@@ -613,16 +744,12 @@ function setPath(node, dotted, value) {
 function runSwitch(args) {
   const [rawName, rawValue] = args.split(/\s+/).filter(Boolean);
   const names = toggleNames();
-  if (!rawName) {
-    announce([names.map((item, index) => [index ? '' : 'Toggles', item, 'aqua'])]);
-    return { ok: true, result: `Toggles: ${names.join(', ')}` };
-  }
+  if (!rawName) return { ok: true, result: `Toggles: ${names.join(', ')}`, say: `Toggles: ${names.join(', ')}` };
   const name = names.find((item) => item.toLowerCase() === rawName.toLowerCase());
   if (!name) return { ok: false, result: `Unknown toggle: ${clean(rawName).slice(0, 40)}. Use switch with no arguments to list them` };
   if (rawValue === undefined) {
-    const now = pick(config, KEYS[name]);
-    announce([[[name, String(now), now ? 'green' : 'red']]]);
-    return { ok: true, result: `${name}=${now}` };
+    const now = `${name}=${pick(config, KEYS[name])}`;
+    return { ok: true, result: now, say: now };
   }
   const value = parseBool(rawValue);
   if (value === null) return { ok: false, result: 'Value must be true or false' };
@@ -630,29 +757,20 @@ function runSwitch(args) {
   features = collectFlags(config);
   shownConfig = publicConfig();
   if (bot && state.connected) applySneak(bot);
-  log('Switch', `${name}=${value}`);
-  announce([[[name, String(value), value ? 'green' : 'red']]]);
   if (sockets.size) sendAll(JSON.stringify({ type: 'snapshot', data: details() }));
-  return { ok: true, result: `${name}=${value}` };
+  return { ok: true, result: `${name}=${value}`, say: `${name}=${value}` };
 }
 
-function runHelp() {
-  announce([[
-    ['!status', 'bot details', 'aqua'],
-    ['!go', '<x y z> [punch|mine]', 'green'],
-    ['!switch', '<name> <true|false>', 'gold']
-  ]]);
-  return { ok: true, result: 'status, go <x y z> [punch|mine], switch <name> <true|false>, join, disconnect, reconnect, say <text>, cmd <command>' };
-}
-
-function runCommand(raw, source = 'api') {
-  const input = clean(raw);
+function dispatch(input, source) {
   const space = input.indexOf(' ');
   const name = (space < 0 ? input : input.slice(0, space)).toLowerCase();
   const args = space < 0 ? '' : input.slice(space + 1).trim();
-  if (name === 'help') return runHelp();
+  if (name === 'help') return { ok: true, result: HELP, say: HELP };
   if (name === 'status') return runStatus();
   if (name === 'go') return startGo(args);
+  if (name === 'stop') return runStop();
+  if (name === 'eat') return startEat();
+  if (name === 'fight') return runFight(args);
   if (name === 'switch') return runSwitch(args);
   if (source === 'chat') return { ok: false, result: 'Unknown command, try !help' };
   if (name === 'join') return { ok: true, result: joinServer() };
@@ -670,6 +788,36 @@ function runCommand(raw, source = 'api') {
   return { ok: false, result: 'Unknown command. Use help to list them' };
 }
 
+function runCommand(raw, source = 'api', who = '') {
+  const input = clean(raw);
+  const outcome = dispatch(input, source);
+  log('Cmd', `${who || source}: ${input.slice(0, 80)} -> ${String(outcome.result).slice(0, 160)}`);
+  const text = outcome.say || (!outcome.ok && source === 'chat' ? outcome.result : '');
+  if (text) say(text);
+  return outcome;
+}
+
+const CHAT_LINES = [
+  /^<([A-Za-z0-9_]{1,16})>\s*(!.+)$/,
+  /^(?:\[[^\]]{1,24}\]\s*)*([A-Za-z0-9_]{1,16})\s*[»›:>]+\s*(!.+)$/
+];
+const lastCommand = new Map();
+
+function chatCommand(target, username, message) {
+  if (username === target.username || !message.startsWith('!')) return;
+  if (!chat || chat['commands-enabled'] === false) return;
+  const allowed = (chat['commands-players'] || []).map((name) => String(name).toLowerCase());
+  if (allowed.length && !allowed.includes(username.toLowerCase())) {
+    log('Cmd', `${username}: ignored, not in chatCommandsPlayers`);
+    return;
+  }
+  const now = Date.now();
+  if (now - (lastCommand.get(username) || 0) < 1000) return;
+  if (lastCommand.size > 100) lastCommand.clear();
+  lastCommand.set(username, now);
+  runCommand(message.slice(1), 'chat', username);
+}
+
 function handleCmd(req, res, url) {
   if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, { Allow: 'GET' });
   if (req.headers['sec-fetch-site'] === 'cross-site') return sendJson(res, 403, { ok: false, error: 'cross-site requests are not allowed' });
@@ -678,7 +826,6 @@ function handleCmd(req, res, url) {
     return sendJson(res, 400, { ok: false, error: 'input is required (max 256 characters), for example ?input=status, ?input=say Hello or ?input=cmd time set day' });
   }
   const outcome = runCommand(input);
-  log('Api', `Command: ${input.replace(/[\r\n]+/g, ' ').slice(0, 100)}`);
   sendJson(res, outcome.ok ? 200 : 409, { ok: outcome.ok, input, result: outcome.result });
 }
 
@@ -979,18 +1126,35 @@ function startModules(target) {
 
   let eating = false;
   target.on('health', async () => {
-    if (!modules.combat || !combat['auto-eat'] || eating || target.food >= combat['eat-below']) return;
-    const food = target.inventory.items().find((item) => registry.itemsByName[item.name]?.food);
-    if (!food) return;
+    if (!modules.combat || !combat['auto-eat'] || eating || busy || target.food >= combat['eat-below']) return;
     eating = true;
     try {
-      await target.equip(food, 'hand');
-      await target.consume();
+      const message = await eatNow(target);
+      if (message) log('AutoEat', message);
     } catch (err) {
       log('AutoEat', err.message);
     } finally {
       eating = false;
     }
+  });
+
+  const swings = new Map();
+  target.on('entitySwingArm', (entity) => {
+    if (entity === target.entity) return;
+    if (swings.size > 60) swings.clear();
+    swings.set(entity.id, Date.now());
+  });
+  target.on('entityHurt', (entity) => {
+    if (entity !== target.entity || !modules.combat || combat['fight-back'] === false) return;
+    const now = Date.now();
+    let attacker = null;
+    for (const [id, at] of swings) {
+      const other = target.entities[id];
+      if (!other || !other.position || now - at > 800 || other.position.distanceTo(target.entity.position) > 6) continue;
+      if (!attacker || (other.type === 'player' && attacker.type !== 'player')) attacker = other;
+    }
+    if (attacker) startFight(target, attacker, 'hit the bot');
+    else log('Combat', 'Took damage from an unknown source');
   });
 
   every('Beds', async () => {
@@ -1001,24 +1165,19 @@ function startModules(target) {
     if (bed) await target.sleep(bed).catch(() => {});
   }, beds.interval);
 
-  const lastCommand = new Map();
   target.on('chat', (username, message) => {
     if (username === target.username) return;
     if (utils['chat-log']) log('Chat', `${username}: ${message}`);
-    if (message.startsWith('!')) {
-      if (!chat || chat['commands-enabled'] === false) return;
-      const allowed = (chat['commands-players'] || []).map((name) => String(name).toLowerCase());
-      if (allowed.length && !allowed.includes(username.toLowerCase())) return;
-      const now = Date.now();
-      if (now - (lastCommand.get(username) || 0) < 1000) return;
-      if (lastCommand.size > 100) lastCommand.clear();
-      lastCommand.set(username, now);
-      const outcome = runCommand(message.slice(1), 'chat');
-      if (!outcome.ok) announce([[['', outcome.result, 'red']]]);
-      return;
-    }
+    if (message.startsWith('!')) return chatCommand(target, username, message);
     if (modules.chat && chat && chat.respond && greeting && chat.reply && greeting.test(message)) {
       target.chat(chat.reply.replaceAll('{player}', username));
+    }
+  });
+
+  target.on('messagestr', (text) => {
+    for (const pattern of CHAT_LINES) {
+      const match = pattern.exec(String(text).trim());
+      if (match) return chatCommand(target, match[1], match[2]);
     }
   });
 
@@ -1100,7 +1259,7 @@ function createBot() {
 }
 
 readline.createInterface({ input: process.stdin, terminal: false }).on('line', (line) => {
-  if (line.trim()) log('Console', runCommand(line).result);
+  if (line.trim()) runCommand(line, 'console');
 });
 
 process.on('uncaughtException', (err) => {
